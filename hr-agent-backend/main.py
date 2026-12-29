@@ -176,11 +176,9 @@ Message: "{message_text}"
             "location": "Rajkot" if "rajkot" in lower else "Head Office",
             "skills": [],
         },
-        "reply_suggestion": "Welcome to Hi-Tech Infraspace HR!
+        "reply_suggestion": """Welcome to Hi-Tech Infraspace HR!
 
-- Applying for a job? Please send your resume (PDF/DOCX) along with:
-  1. Position you are applying for
-  2. Expected salary (CTC)",
+- Applying for a job? Send your resume (PDF/DOCX) here with the position you are applying for and your expected salary?""",
     }
 
 
