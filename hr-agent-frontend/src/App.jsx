@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import InterviewSchedule from "./InterviewSchedule";
 
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = "https://hr-automation-hr-agent-backend.vercel.app";
 
 const getInitials = (name = "") =>
   name
