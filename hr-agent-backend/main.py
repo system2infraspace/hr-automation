@@ -176,7 +176,11 @@ Message: "{message_text}"
             "location": "Rajkot" if "rajkot" in lower else "Head Office",
             "skills": [],
         },
-        "reply_suggestion": "Please send a clear manpower request, e.g. 'Need 1 Billing Engineer for Rajkot with AutoCAD skills.'",
+        "reply_suggestion": "Welcome to Hi-Tech Infraspace HR!
+
+- Applying for a job? Please send your resume (PDF/DOCX) along with:
+  1. Position you are applying for
+  2. Expected salary (CTC)",
     }
 
 
