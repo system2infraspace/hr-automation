@@ -6,34 +6,46 @@ import re
 from typing import List, Optional
 
 import httpx
+from docx import Document
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
 from pypdf import PdfReader
-from docx import Document
-from supabase import create_client, Client
+from supabase import Client, create_client
 
 load_dotenv()
 
-from interviews import router as interviews_router, create_interview_if_missing
+from interviews import (
+    create_interview_if_missing,
+    normalize_phone,
+    router as interviews_router,
+    send_whatsapp_message,
+)
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN")
+WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "hitech_hr_verify_2026")
+MANAGEMENT_WHATSAPP_NUMBERS = [
+    normalize_phone(x)
+    for x in os.getenv("MANAGEMENT_WHATSAPP_NUMBERS", "").split(",")
+    if x.strip()
+]
 
 if not SUPABASE_URL or not SUPABASE_KEY:
-    raise ValueError("SUPABASE_URL and SUPABASE_KEY must be set in .env")
+    raise ValueError("SUPABASE_URL and SUPABASE_KEY must be set in environment variables")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 ai_client = (
     genai.Client(
         api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=20000),  # 20s timeout
+        http_options=types.HttpOptions(timeout=20000),
     )
     if GEMINI_API_KEY
     else None
@@ -101,19 +113,28 @@ def guess_name_from_text(resume_text: str, fallback_name: str) -> str:
     return fallback_name
 
 
-def send_telegram_message(chat_id: str, text: str) -> bool:
-    if not chat_id or not TELEGRAM_BOT_TOKEN:
-        return False
+def download_whatsapp_media(media_id: str) -> Optional[bytes]:
+    if not media_id or not WHATSAPP_ACCESS_TOKEN:
+        return None
+    headers = {"Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}"}
     try:
-        httpx.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
-            timeout=10.0,
+        meta_resp = httpx.get(
+            f"https://graph.facebook.com/v21.0/{media_id}",
+            headers=headers,
+            timeout=15.0,
         )
-        return True
+        if meta_resp.status_code != 200:
+            print(f"WhatsApp media metadata error: {meta_resp.text}")
+            return None
+        media_url = meta_resp.json().get("url")
+        if not media_url:
+            return None
+        file_resp = httpx.get(media_url, headers=headers, timeout=30.0)
+        if file_resp.status_code == 200:
+            return file_resp.content
     except Exception as e:
-        print(f"Failed to send Telegram notification: {e}")
-        return False
+        print(f"Error downloading WhatsApp media: {e}")
+    return None
 
 
 def parse_manpower_message(message_text: str) -> dict:
@@ -241,10 +262,9 @@ def _process_and_save_resume(
     role: str,
     required_skills: str,
     req_code: str,
-    telegram_chat_id: str,
+    sender_phone: str = "",
 ) -> dict:
     text = extract_text_from_file(filename, content)
-    print(f"[RESUME TEXT PREVIEW for {filename}]:\n{text[:300]}\n---")
     fallback_name = os.path.splitext(filename or "Candidate")[0]
 
     caption_ctc = 0
@@ -265,18 +285,18 @@ def _process_and_save_resume(
 
     candidate_name = ai_res.get("name") or fallback_name
     final_ctc = int(ai_res.get("expected_ctc") or caption_ctc or 0)
+    final_phone = normalize_phone(sender_phone or ai_res.get("phone") or "")
 
     record = {
         "full_name": candidate_name,
         "name": candidate_name,
-        "phone": ai_res.get("phone") or "",
+        "phone": final_phone,
         "req_code": req_code,
         "role": clean_role,
         "location": ai_res.get("location") or "Not Specified",
         "expected_ctc": final_ctc,
         "score": int(ai_res.get("total_score") or 0),
         "decision": ai_res.get("decision") or "HR_REVIEW",
-        "telegram_chat_id": telegram_chat_id,
     }
 
     supabase.table("candidates").insert(record).execute()
@@ -285,7 +305,157 @@ def _process_and_save_resume(
 
 @app.get("/")
 def root():
-    return {"status": "ok", "service": "Hi-Tech Infraspace HR Automation API"}
+    return {"status": "ok", "service": "Hi-Tech Infraspace HR Automation API (WhatsApp)"}
+
+
+@app.get("/webhook/whatsapp")
+def verify_whatsapp_webhook(
+    hub_mode: Optional[str] = Query(None, alias="hub.mode"),
+    hub_verify_token: Optional[str] = Query(None, alias="hub.verify_token"),
+    hub_challenge: Optional[str] = Query(None, alias="hub.challenge"),
+):
+    if hub_mode == "subscribe" and hub_verify_token == WHATSAPP_VERIFY_TOKEN:
+        return PlainTextResponse(content=hub_challenge or "", status_code=200)
+    raise HTTPException(status_code=403, detail="Verification token mismatch")
+
+
+@app.post("/webhook/whatsapp")
+async def receive_whatsapp_webhook(request: Request):
+    body = await request.json()
+    try:
+        entries = body.get("entry", [])
+        for entry in entries:
+            for change in entry.get("changes", []):
+                value = change.get("value", {})
+                messages = value.get("messages", [])
+                contacts = value.get("contacts", [])
+                sender_name = (
+                    contacts[0].get("profile", {}).get("name", "User")
+                    if contacts
+                    else "User"
+                )
+
+                for msg in messages:
+                    from_phone = msg.get("from", "")
+                    msg_type = msg.get("type", "")
+
+                    # 1) Incoming Text Message (Manpower Request)
+                    if msg_type == "text":
+                        text = msg.get("text", {}).get("body", "").strip()
+                        if not text:
+                            continue
+
+                        parsed = parse_manpower_message(text)
+                        if not parsed.get("is_manpower_request"):
+                            reply = parsed.get("reply_suggestion") or (
+                                "Hi-Tech Infraspace HR Agent is active!\n"
+                                "• Managers: send a manpower request (e.g. 'Need 1 Billing Engineer for Rajkot').\n"
+                                "• Candidates: send your resume as a PDF or DOCX file."
+                            )
+                            send_whatsapp_message(from_phone, reply)
+                            continue
+
+                        data = parsed.get("extracted_data", {})
+                        req_code = f"REQ-{random.randint(1000, 9999)}"
+                        skills = data.get("skills") or []
+                        skills_str = ", ".join(skills) if isinstance(skills, list) else str(skills)
+                        role = data.get("role") or "Unknown Role"
+                        count = int(data.get("positions_count") or 1)
+                        location = data.get("location") or "Head Office"
+
+                        supabase.table("requisitions").insert({
+                            "req_code": req_code,
+                            "role": role,
+                            "positions_count": count,
+                            "location": location,
+                            "skills": skills_str,
+                            "status": "PENDING_APPROVAL",
+                        }).execute()
+
+                        send_whatsapp_message(
+                            from_phone,
+                            f"Your manpower request *{req_code}* ({role}, Qty: {count}, {location}) "
+                            f"has been logged and sent for Management approval.",
+                        )
+
+                        for mgmt_num in MANAGEMENT_WHATSAPP_NUMBERS:
+                            send_whatsapp_message(
+                                mgmt_num,
+                                f"New Manpower Request: *{req_code}*\n"
+                                f"Requested by: {sender_name}\n"
+                                f"Role: {role}\n"
+                                f"Count: {count}\n"
+                                f"Location: {location}\n"
+                                f"Skills: {skills_str}\n"
+                                f"Please review and approve in the Admin Panel.",
+                            )
+
+                    # 2) Incoming Document (Candidate Resume PDF/DOCX/TXT)
+                    elif msg_type == "document":
+                        doc = msg.get("document", {})
+                        media_id = doc.get("id", "")
+                        filename = doc.get("filename", "resume.pdf")
+                        caption = doc.get("caption", "").strip()
+
+                        if not filename.lower().endswith((".pdf", ".docx", ".txt")):
+                            send_whatsapp_message(
+                                from_phone,
+                                "Please send your resume as a PDF, DOCX, or TXT file.",
+                            )
+                            continue
+
+                        file_bytes = await run_in_threadpool(download_whatsapp_media, media_id)
+                        if not file_bytes:
+                            send_whatsapp_message(
+                                from_phone,
+                                "Sorry, could not download your resume. Please try sending it again.",
+                            )
+                            continue
+
+                        req_res = (
+                            supabase.table("requisitions")
+                            .select("*")
+                            .eq("status", "OPEN")
+                            .order("created_at", desc=True)
+                            .execute()
+                        )
+                        open_reqs = req_res.data or []
+                        matched_role = caption
+                        matched_skills = ""
+                        matched_req_code = ""
+
+                        if caption:
+                            for r in open_reqs:
+                                if caption.lower() in (r.get("role") or "").lower():
+                                    matched_role = r.get("role") or caption
+                                    matched_skills = r.get("skills") or ""
+                                    matched_req_code = r.get("req_code") or ""
+                                    break
+                        elif open_reqs:
+                            latest = open_reqs[0]
+                            matched_role = latest.get("role") or "General Role"
+                            matched_skills = latest.get("skills") or ""
+                            matched_req_code = latest.get("req_code") or ""
+
+                        record = await run_in_threadpool(
+                            _process_and_save_resume,
+                            filename,
+                            file_bytes,
+                            matched_role,
+                            matched_skills,
+                            matched_req_code,
+                            from_phone,
+                        )
+                        send_whatsapp_message(
+                            from_phone,
+                            f"Thank you, {record['name']}!\n"
+                            f"Your resume for '{record['role']}' has been received and logged.\n"
+                            f"Our HR team will contact you here if shortlisted.",
+                        )
+    except Exception as e:
+        print(f"WhatsApp webhook error: {e}")
+
+    return {"status": "ok"}
 
 
 @app.post("/parse-whatsapp")
@@ -361,7 +531,7 @@ def score_candidate(payload: CandidateScoreRequest):
     supabase.table("candidates").insert({
         "full_name": candidate_name,
         "name": candidate_name,
-        "phone": payload.phone or result.get("phone") or "",
+        "phone": normalize_phone(payload.phone or result.get("phone") or ""),
         "req_code": payload.req_code or "",
         "role": payload.role,
         "location": payload.location or result.get("location") or "Not Specified",
@@ -379,7 +549,7 @@ async def score_bulk_resumes(
     role: str = Form(""),
     required_skills: str = Form(""),
     req_code: str = Form(""),
-    telegram_chat_id: str = Form(""),
+    phone: str = Form(""),
 ):
     results = []
     for file in files:
@@ -391,7 +561,7 @@ async def score_bulk_resumes(
             role,
             required_skills,
             req_code,
-            telegram_chat_id,
+            phone,
         )
         results.append(record)
 
@@ -415,7 +585,6 @@ def update_candidate_decision(candidate_id: str, status: str, reviewer: str = "H
         raise HTTPException(status_code=404, detail="Candidate not found")
 
     candidate = res.data[0]
-    chat_id = candidate.get("telegram_chat_id") or ""
     name = candidate.get("full_name") or candidate.get("name") or "Candidate"
     role = candidate.get("role") or "the open position"
     phone = candidate.get("phone") or ""
@@ -428,7 +597,6 @@ def update_candidate_decision(candidate_id: str, status: str, reviewer: str = "H
                 name=name,
                 role=role,
                 phone=phone,
-                chat_id=chat_id,
             )
         except Exception as e:
             print(f"[INTERVIEW CREATE ERROR]: {e}")
@@ -439,7 +607,7 @@ def update_candidate_decision(candidate_id: str, status: str, reviewer: str = "H
             f"Hi-Tech Infraspace Pvt. Ltd.\n"
             f"Our HR team is scheduling your interview and will share the date & time shortly."
         )
-        notified = send_telegram_message(chat_id, msg)
+        notified = send_whatsapp_message(phone, msg)
 
     elif status == "REJECTED":
         msg = (
@@ -447,7 +615,7 @@ def update_candidate_decision(candidate_id: str, status: str, reviewer: str = "H
             f"Thank you for applying for '{role}' at Hi-Tech Infraspace Pvt. Ltd. "
             f"After reviewing your profile, we will not be moving forward at this time."
         )
-        notified = send_telegram_message(chat_id, msg)
+        notified = send_whatsapp_message(phone, msg)
 
     return {
         "ok": True,
