@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+httpx
+python-dotenv
+pydantic
+supabase
+google-genai
+pypdf
+python-docx
+python-multipart
