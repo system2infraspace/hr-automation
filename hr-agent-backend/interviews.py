@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Optional
 
 import httpx
@@ -10,7 +11,8 @@ router = APIRouter(prefix="/interviews", tags=["Interviews"])
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
+WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -25,23 +27,42 @@ class InterviewUpdateRequest(BaseModel):
     notify_candidate: bool = True
 
 
-def send_telegram_message(chat_id: str, text: str) -> bool:
-    if not chat_id or not TELEGRAM_BOT_TOKEN:
+def normalize_phone(phone: str) -> str:
+    """Keep digits only; prepend 91 if it's a 10-digit Indian number."""
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 10:
+        return f"91{digits}"
+    return digits
+
+
+def send_whatsapp_message(to_phone: str, text: str) -> bool:
+    to_number = normalize_phone(to_phone)
+    if not to_number or not WHATSAPP_PHONE_NUMBER_ID or not WHATSAPP_ACCESS_TOKEN:
         return False
+    url = f"https://graph.facebook.com/v21.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
+    headers = {
+        "Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": to_number,
+        "type": "text",
+        "text": {"body": text},
+    }
     try:
-        httpx.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
-            timeout=10.0,
-        )
+        resp = httpx.post(url, headers=headers, json=payload, timeout=15.0)
+        if resp.status_code >= 400:
+            print(f"WhatsApp API error ({resp.status_code}): {resp.text}")
+            return False
         return True
     except Exception as e:
-        print(f"Failed to send Telegram notification: {e}")
+        print(f"Failed to send WhatsApp notification: {e}")
         return False
 
 
 def create_interview_if_missing(
-    candidate_id: str, name: str, role: str, phone: str = "", chat_id: str = ""
+    candidate_id: str, name: str, role: str, phone: str = ""
 ):
     """Called automatically when HR clicks Shortlist on a candidate."""
     existing = (
@@ -56,8 +77,7 @@ def create_interview_if_missing(
                 "candidate_id": candidate_id,
                 "candidate_name": name,
                 "role": role,
-                "phone": phone,
-                "telegram_chat_id": chat_id,
+                "phone": normalize_phone(phone),
                 "status": "PENDING_SLOT",
             }
         ).execute()
@@ -98,7 +118,7 @@ def update_interview(interview_id: str, payload: InterviewUpdateRequest):
 
     if (
         payload.notify_candidate
-        and interview.get("telegram_chat_id")
+        and interview.get("phone")
         and payload.interview_date
     ):
         msg = (
@@ -113,6 +133,6 @@ def update_interview(interview_id: str, payload: InterviewUpdateRequest):
         if payload.notes:
             msg += f"• Notes: {payload.notes}\n"
         msg += "\nPlease reply if you need to reschedule."
-        notified = send_telegram_message(interview["telegram_chat_id"], msg)
+        notified = send_whatsapp_message(interview["phone"], msg)
 
     return {"ok": True, "interview": interview, "notified": notified}
